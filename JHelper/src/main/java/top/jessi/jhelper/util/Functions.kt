@@ -24,6 +24,9 @@ import android.webkit.WebSettings
 import androidx.annotation.RequiresPermission
 import java.io.IOException
 import java.net.ServerSocket
+import java.net.URI
+import java.net.URISyntaxException
+import java.net.URLDecoder
 import java.util.Locale
 import java.util.regex.Pattern
 import kotlin.system.exitProcess
@@ -309,22 +312,64 @@ object Functions {
     }
 
     /**
-     * 校验url
+     * 校验 HTTP(S) URL 的 URI 格式、主机名及端口，不检查地址是否可访问。
+     * 主机名需符合 URI 的服务器地址格式。
      */
     @JvmStatic
     fun checkUrl(url: String): Boolean {
-        return !TextUtils.isEmpty(url) && !url.contains(" ") && url.matches("^https?://.*$".toRegex())
+        val uri = try {
+            URI(url)
+        } catch (e: URISyntaxException) {
+            return false
+        }
+        return (uri.scheme.equals("http", ignoreCase = true) || uri.scheme.equals("https", ignoreCase = true))
+                && !uri.host.isNullOrEmpty()
+                && uri.port <= 65535
     }
 
     /**
-     * 提取字符串中的协议部分 （协议 主机名 端口）
+     * 提取 HTTP(S) URL 中的协议和原始 authority（包含主机名及可选的用户信息、端口）。
+     * 协议匹配不区分大小写，返回内容保留原始大小写。
      */
     @JvmStatic
     fun extractHost(url: String): String {
         val urlPattern = "^(https?://[^/?#]+)"
-        val pattern = Pattern.compile(urlPattern)
+        val pattern = Pattern.compile(urlPattern, Pattern.CASE_INSENSITIVE)
         val matcher = pattern.matcher(url)
         return if (matcher.find()) matcher.group() else ""
+    }
+
+    /**
+     * 提取 HTTP(S) URL 的原始路径，保留已有的百分号编码，不自动编码其他字符。
+     * 路径为空时返回 "/"，URL 无效时返回空字符串。
+     * 使用 [URI] 解析，主机名需符合 URI 的服务器地址格式。
+     */
+    @JvmStatic
+    fun extractApi(url: String): String {
+        if (!checkUrl(url)) return ""
+        val uri = URI(url)
+        return uri.rawPath.ifEmpty { "/" }
+    }
+
+    /**
+     * 提取 HTTP(S) URL 的查询参数，按 UTF-8 解码（包括将 '+' 转为空格）。
+     * 无值参数按空字符串处理，同名参数保留最后一个值；无参数或 URL 无效时返回空 Map。
+     * 使用 [URI] 解析，主机名需符合 URI 的服务器地址格式。
+     */
+    @JvmStatic
+    fun extractQuery(url: String): Map<String, String> {
+        if (!checkUrl(url)) return emptyMap()
+        val uri = URI(url)
+        val query = uri.rawQuery ?: return emptyMap()
+        if (query.isEmpty()) return emptyMap()
+        val queryMap = LinkedHashMap<String, String>()
+        for (parameter in query.split('&')) {
+            val separator = parameter.indexOf('=')
+            val name = if (separator < 0) parameter else parameter.substring(0, separator)
+            val value = if (separator < 0) "" else parameter.substring(separator + 1)
+            queryMap[URLDecoder.decode(name, "UTF-8")] = URLDecoder.decode(value, "UTF-8")
+        }
+        return queryMap
     }
 
     /**
