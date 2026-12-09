@@ -330,6 +330,90 @@ object Files {
     }
 
     /**
+     * 清空目录中的文件和子目录，保留该目录本身。
+     * 目录符号链接只删除链接，不删除链接指向的内容。
+     *
+     * @param dir 要清空的目录
+     * @return true：清空成功（包括空目录）；false：目录不存在、不是目录或清空失败，可能已删除部分内容
+     */
+    @JvmStatic
+    fun clearDir(dir: File): Boolean {
+        try {
+            if (!dir.isDirectory) return false
+            val children = dir.listFiles() ?: return false
+            val fileStack: ArrayDeque<File> = ArrayDeque()
+            children.forEach { fileStack.addLast(it) }
+            val dirsToDelete = mutableListOf<File>()
+            while (fileStack.isNotEmpty()) {
+                val current = fileStack.removeLast()
+                // 先规范化父目录，避免父路径中的链接影响对当前项的判断。
+                val parent = current.parentFile ?: return false
+                val normalized = File(parent.canonicalFile, current.name)
+                val isSymbolicLink = normalized.absoluteFile != normalized.canonicalFile
+                if (current.isDirectory && !isSymbolicLink) {
+                    val nested = current.listFiles() ?: return false
+                    dirsToDelete.add(current)
+                    nested.forEach { fileStack.addLast(it) }
+                } else if (!current.delete()) {
+                    return false
+                }
+            }
+            for (childDir in dirsToDelete.asReversed()) {
+                if (!childDir.delete()) return false
+            }
+            return true
+        } catch (e: IOException) {
+            Log.w(TAG, "clear directory failed: ${dir.absolutePath}", e)
+            return false
+        } catch (e: SecurityException) {
+            Log.w(TAG, "clear directory failed: ${dir.absolutePath}", e)
+            return false
+        }
+    }
+
+    /**
+     * 清空目录中的文件和子目录，保留该目录本身。
+     *
+     * @param dirPath 要清空的目录路径
+     * @return true：清空成功（包括空目录）；false：路径为空、目录不存在、不是目录或清空失败，可能已删除部分内容
+     */
+    @JvmStatic
+    fun clearDir(dirPath: String): Boolean {
+        if (dirPath.isEmpty()) return false
+        return clearDir(File(dirPath))
+    }
+
+    /**
+     * 获取目录下最后修改时间最新的文件，不递归搜索子目录。
+     * 如果多个文件的修改时间相同，返回其中一个。
+     *
+     * @param dir 要搜索的目录
+     * @return 最新文件；目录不存在、不是目录、无法读取或没有文件时返回 null
+     */
+    @JvmStatic
+    fun getLatestFile(dir: File): File? {
+        return try {
+            if (!dir.isDirectory) return null
+            dir.listFiles()?.filter { it.isFile }?.maxByOrNull { it.lastModified() }
+        } catch (e: SecurityException) {
+            Log.w(TAG, "get latest file failed: ${dir.absolutePath}", e)
+            null
+        }
+    }
+
+    /**
+     * 获取目录下最后修改时间最新的文件，不递归搜索子目录。
+     *
+     * @param dirPath 要搜索的目录路径
+     * @return 最新文件；路径为空、目录不存在、不是目录、无法读取或没有文件时返回 null
+     */
+    @JvmStatic
+    fun getLatestFile(dirPath: String): File? {
+        if (dirPath.isEmpty()) return null
+        return getLatestFile(File(dirPath))
+    }
+
+    /**
      * 读取文件内容
      *
      * @param file 文件
