@@ -67,7 +67,7 @@ object AppInstaller {
                     val observer = entry.value.callback as? ObservationCallback ?: continue
                     if (observer.observation === this) {
                         requests.remove(entry.key, entry.value)
-                        main.removeCallbacks(entry.value.timeout)
+                        cancelTimeout(entry.value)
                     }
                 }
             }
@@ -94,10 +94,12 @@ object AppInstaller {
     }
 
     private class Request(
-        val context: Context, val token: String, val callback: Callback, val silent: Boolean, val timeout: Runnable
+        val context: Context, val token: String, val callback: Callback, val silent: Boolean
     ) {
         // 访问和修改时持有 sessionLock，防止确认返回与最终结果并发。
         var awaitingConfirmation = false
+        var timeoutGeneration = 0L
+        var timeout: Runnable? = null
     }
 
     private val requests = ConcurrentHashMap<Int, Request>()
@@ -188,17 +190,7 @@ object AppInstaller {
                 val intent = resultIntent(app, id, requestToken)
                 val flags = PendingIntent.FLAG_UPDATE_CURRENT or mutableFlag()
                 val pending = PendingIntent.getBroadcast(app, id, intent, flags)
-                val timeout = Runnable {
-                    statusExecutor.execute {
-                        synchronized(sessionLock) {
-                            val active = requests[id]
-                            if (active != null && active.token == requestToken && !active.awaitingConfirmation) {
-                                finish(app, id, requestToken, Result(Status.RESULT_UNKNOWN, "等待安装结果超时，安装可能仍在进行", id))
-                            }
-                        }
-                    }
-                }
-                val request = Request(app, requestToken, callback, silent, timeout)
+                val request = Request(app, requestToken, callback, silent)
                 synchronized(sessionLock) {
                     val result = Result(Status.PREPARING, "正在写入安装会话", id)
                     if (!InstallSessionStore.put(app, InstallSessionStore.Entry(id, requestToken, silent, result))) {
@@ -226,8 +218,13 @@ object AppInstaller {
                         }
                     }
                     // 普通安装可能等待用户确认，不在提交时启动计时。
+                    var timedRequest: Request? = null
                     synchronized(sessionLock) {
-                        if (silent && requests[id] === request) main.postDelayed(timeout, TIMEOUT_MS)
+                        val active = requests[id]?.takeIf { it.token == requestToken && !it.awaitingConfirmation }
+                        if (silent && active != null) {
+                            scheduleTimeout(id, active)
+                            timedRequest = active
+                        }
                     }
                     commitAttempted = true
                     session.commit(pending.intentSender)
@@ -237,7 +234,11 @@ object AppInstaller {
                         val current = InstallSessionStore.get(app, id)
                         if (current != null && current.token == requestToken && current.result.status == Status.PREPARING) {
                             val saved = save(app, current.copy(result = installing))
-                            requests[id]?.takeIf { it.token == requestToken }?.let { it to saved }
+                            val active = requests[id]?.takeIf { it.token == requestToken }
+                            if (silent && active != null && active !== timedRequest && !active.awaitingConfirmation) {
+                                scheduleTimeout(id, active)
+                            }
+                            active?.let { it to saved }
                         } else null
                     }
                     if (observer != null) main.post {
@@ -290,7 +291,7 @@ object AppInstaller {
             val request = requests[sessionId] ?: return false
             if (request.silent || !request.awaitingConfirmation) return false
             request.awaitingConfirmation = false
-            main.postDelayed(request.timeout, TIMEOUT_MS)
+            scheduleTimeout(sessionId, request)
             val previousConfirmation = confirmations[sessionId]
             statusExecutor.execute {
                 synchronized(sessionLock) {
@@ -304,7 +305,7 @@ object AppInstaller {
                         if (observer != null && observer !== request && observer.token == request.token &&
                             observer.awaitingConfirmation) {
                             observer.awaitingConfirmation = false
-                            main.postDelayed(observer.timeout, TIMEOUT_MS)
+                            scheduleTimeout(sessionId, observer)
                         }
                         if (!saved && observer != null && observer.token == request.token) main.post {
                             val active = synchronized(sessionLock) { requests[sessionId] === observer && !observer.awaitingConfirmation }
@@ -324,7 +325,7 @@ object AppInstaller {
             val request = requests[sessionId] ?: return false
             requests.remove(sessionId)
             (request.callback as? ObservationCallback)?.observation?.clearCallback()
-            main.removeCallbacks(request.timeout)
+            cancelTimeout(request)
             // 保留系统回调 PendingIntent，以便最终状态仍可写入持久化记录。
             return true
         }
@@ -363,22 +364,11 @@ object AppInstaller {
                 return true
             }
             val token = entry.token
-            val timeout = Runnable {
-                statusExecutor.execute {
-                    synchronized(sessionLock) {
-                        val active = requests[sessionId]
-                        if (active != null && active.token == token && !active.awaitingConfirmation) {
-                            finish(app, sessionId, token,
-                                Result(Status.RESULT_UNKNOWN, "等待安装结果超时，安装可能仍在进行", sessionId))
-                        }
-                    }
-                }
-            }
-            val request = Request(app, token, callback, entry.silent, timeout)
+            val request = Request(app, token, callback, entry.silent)
             request.awaitingConfirmation = result.status == Status.USER_ACTION_REQUIRED
             requests[sessionId] = request
             if ((entry.silent || entry.confirmationFinished) && result.status == Status.INSTALLING) {
-                main.postDelayed(timeout, TIMEOUT_MS)
+                scheduleTimeout(sessionId, request)
             }
             main.post {
                 val active = synchronized(sessionLock) {
@@ -530,7 +520,7 @@ object AppInstaller {
                     }
                     requests[id]?.takeIf { it.token == token }?.also {
                         it.awaitingConfirmation = true
-                        main.removeCallbacks(it.timeout)
+                        cancelTimeout(it)
                     }
                 }
                 if (request != null) main.post {
@@ -567,7 +557,7 @@ object AppInstaller {
             val current = requests[id]?.takeIf { it.token == token }
             if (current != null) {
                 requests.remove(id)
-                main.removeCallbacks(current.timeout)
+                cancelTimeout(current)
             }
             current to persisted
         }
@@ -576,6 +566,32 @@ object AppInstaller {
             val delivered = if (request.second) result else withSaveWarning(result)
             post(observer.callback, delivered)
         }
+    }
+
+    /** 调用方须持有 sessionLock。每次计时绑定独立代次，已排队任务也可失效。 */
+    private fun scheduleTimeout(sessionId: Int, request: Request) {
+        cancelTimeout(request)
+        val generation = request.timeoutGeneration
+        val task = Runnable {
+            statusExecutor.execute {
+                synchronized(sessionLock) {
+                    if (requests[sessionId] === request && !request.awaitingConfirmation &&
+                        request.timeoutGeneration == generation) {
+                        finish(request.context, sessionId, request.token,
+                            Result(Status.RESULT_UNKNOWN, "等待安装结果超时，安装可能仍在进行", sessionId))
+                    }
+                }
+            }
+        }
+        request.timeout = task
+        main.postDelayed(task, TIMEOUT_MS)
+    }
+
+    /** 调用方须持有 sessionLock。 */
+    private fun cancelTimeout(request: Request) {
+        request.timeoutGeneration++
+        request.timeout?.let { main.removeCallbacks(it) }
+        request.timeout = null
     }
 
     private fun save(context: Context, entry: InstallSessionStore.Entry): Boolean {
