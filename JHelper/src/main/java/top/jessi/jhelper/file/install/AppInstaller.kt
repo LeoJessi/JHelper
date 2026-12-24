@@ -29,6 +29,7 @@ import java.util.concurrent.atomic.AtomicReference
 /**
  * 本地安装器。宿主需要自行声明 REQUEST_INSTALL_PACKAGES；静默安装还依赖设备授权。
  * 回调在主线程执行，只在当前进程有效；会话状态可通过 getResult/getResults 查询。
+ * 安装、监听和状态查询须与 InstallResultReceiver 运行在同一进程。
  */
 object AppInstaller {
     enum class Status { PREPARING, INSTALLING, USER_ACTION_REQUIRED, SUCCESS, FAILURE, PERMISSION_REQUIRED, SILENT_UNAVAILABLE, RESULT_UNKNOWN }
@@ -52,12 +53,30 @@ object AppInstaller {
         fun onResult(result: Result)
     }
 
-    /** 可在取得会话 ID 前释放回调；不会取消安装或阻止状态保存。 */
+    /** 可在取得会话 ID 前停止监听；不会取消安装或阻止状态保存。 */
     class Observation internal constructor(callback: Callback) {
         private val callback = AtomicReference<Callback?>(callback)
 
         /** 已派发或正在执行的回调可能继续执行。 */
-        fun stop(): Boolean = callback.getAndSet(null) != null
+        fun stop(): Boolean {
+            val stopped = callback.getAndSet(null) != null
+            synchronized(sessionLock) {
+                val entries = requests.entries.iterator()
+                while (entries.hasNext()) {
+                    val entry = entries.next()
+                    val observer = entry.value.callback as? ObservationCallback ?: continue
+                    if (observer.observation === this) {
+                        requests.remove(entry.key, entry.value)
+                        main.removeCallbacks(entry.value.timeout)
+                    }
+                }
+            }
+            return stopped
+        }
+
+        internal fun isStopped(): Boolean = callback.get() == null
+
+        internal fun clearCallback() { callback.getAndSet(null) }
 
         internal fun deliver(result: Result) {
             val current = callback.get() ?: return
@@ -68,6 +87,10 @@ object AppInstaller {
             }
             current.onResult(result)
         }
+    }
+
+    private class ObservationCallback(val observation: Observation) : Callback {
+        override fun onResult(result: Result) = observation.deliver(result)
     }
 
     private class Request(
@@ -114,7 +137,7 @@ object AppInstaller {
     fun installWithHandle(context: Context, file: File, silent: Boolean = false,
                           options: Options = Options(), callback: Callback): Observation {
         val observation = Observation(callback)
-        install(context, file, silent, options, Callback { observation.deliver(it) })
+        install(context, file, silent, options, ObservationCallback(observation))
         return observation
     }
 
@@ -185,7 +208,9 @@ object AppInstaller {
                     }
                     confirmations.remove(id)
                     preparing[id] = requestToken
-                    requests[id] = request
+                    if (callback !is ObservationCallback || !callback.observation.isStopped()) {
+                        requests[id] = request
+                    }
                 }
                 registered = true
                 main.post {
@@ -298,6 +323,7 @@ object AppInstaller {
         synchronized(sessionLock) {
             val request = requests[sessionId] ?: return false
             requests.remove(sessionId)
+            (request.callback as? ObservationCallback)?.observation?.clearCallback()
             main.removeCallbacks(request.timeout)
             // 保留系统回调 PendingIntent，以便最终状态仍可写入持久化记录。
             return true
