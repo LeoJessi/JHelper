@@ -728,11 +728,25 @@ object Files {
         AppInstaller.install(context, path, silent, callback)
     }
 
+    /** 可指定文件大小上限、可信摘要和预期包名。 */
+    @JvmStatic
+    @JvmOverloads
+    fun install(context: Context, path: String, silent: Boolean = false, options: AppInstaller.Options, callback: AppInstaller.Callback) {
+        AppInstaller.install(context, path, silent, options, callback)
+    }
+
     /** 回调在主线程执行，用户确认 Intent 由调用方负责启动。 */
     @JvmStatic
     @JvmOverloads
     fun install(context: Context, file: File, silent: Boolean = false, callback: AppInstaller.Callback) {
         AppInstaller.install(context, file, silent, callback)
+    }
+
+    /** 可指定文件大小上限、可信摘要和预期包名。 */
+    @JvmStatic
+    @JvmOverloads
+    fun install(context: Context, file: File, silent: Boolean = false, options: AppInstaller.Options, callback: AppInstaller.Callback) {
+        AppInstaller.install(context, file, silent, options, callback)
     }
 
 }

@@ -42,11 +42,12 @@ object AppInstaller {
         val systemStatus: Int? = null
     )
 
-    /** SHA-256 针对传入的完整文件，必须由可信渠道提供。 */
+    /** 摘要针对传入的完整文件；同时指定时均须匹配。SHA-256 应由可信渠道提供。 */
     data class Options @JvmOverloads constructor(
-        val maxBytes: Long = 4L * 1024 * 1024 * 1024,
+        val maxBytes: Long = 1024L * 1024 * 1024,
         val expectedSha256: String? = null,
-        val expectedPackageName: String? = null
+        val expectedPackageName: String? = null,
+        val expectedMd5: String? = null
     )
 
     fun interface Callback {
@@ -145,7 +146,8 @@ object AppInstaller {
 
     /** 安装私有副本，并按需校验输入文件摘要和基础 APK 包名。 */
     @JvmStatic
-    fun install(context: Context, file: File, silent: Boolean, options: Options, callback: Callback) {
+    @JvmOverloads
+    fun install(context: Context, file: File, silent: Boolean = false, options: Options, callback: Callback) {
         val app = context.applicationContext
         try { executor.execute {
             val installer = try {
@@ -280,12 +282,51 @@ object AppInstaller {
     fun install(context: Context, path: String, silent: Boolean = false, callback: Callback) =
         install(context, File(path), silent, callback)
 
+    /** 使用指定的大小限制及可选身份校验安装本地文件路径。 */
+    @JvmStatic
+    @JvmOverloads
+    fun install(context: Context, path: String, silent: Boolean = false, options: Options, callback: Callback) =
+        install(context, File(path), silent, options, callback)
+
+    enum class SessionPresence { PRESENT, ABSENT, UNAVAILABLE }
+
+    /** 系统会话存在性仅供核查，不代表安装成功或失败。 */
+    data class SessionCheck(val result: Result, val presence: SessionPresence)
+
+    /**
+     * 查询本地记录和系统会话存在性，不修改记录或会话；请在工作线程调用。
+     * 会话 ID 可能复用，PRESENT 不能证明该系统会话就是原会话。
+     * 没有记录或查询过程中记录被替换时返回 null。
+     */
+    @JvmStatic
+    @WorkerThread
+    fun checkSession(context: Context, sessionId: Int): SessionCheck? {
+        val app = context.applicationContext
+        val token = synchronized(sessionLock) {
+            InstallSessionStore.get(app, sessionId)?.token
+        } ?: return null
+        val presence = try {
+            if (app.packageManager.packageInstaller.getSessionInfo(sessionId) != null)
+                SessionPresence.PRESENT else SessionPresence.ABSENT
+        } catch (e: Exception) {
+            Log.w(TAG, "无法核实安装会话：$sessionId", e)
+            SessionPresence.UNAVAILABLE
+        }
+        return synchronized(sessionLock) {
+            val current = InstallSessionStore.get(app, sessionId)
+            if (current == null || current.token != token) null
+            else SessionCheck(materialize(current), presence)
+        }
+    }
+
     /**
      * 宿主收到系统确认 Activity 的返回结果时调用，开始等待安装结果的超时计时。
      * 该返回事件不表示安装成功；最终结果仍以安装回调为准。
+     * 请在工作线程调用，避免等待其他线程持有的会话锁时阻塞主线程。
      * @return 此次是否启动了计时；会话已结束或不在等待确认时返回 false。
      */
     @JvmStatic
+    @WorkerThread
     fun onConfirmationFinished(sessionId: Int): Boolean {
         synchronized(sessionLock) {
             val request = requests[sessionId] ?: return false

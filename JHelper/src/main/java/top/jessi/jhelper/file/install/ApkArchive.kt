@@ -28,12 +28,18 @@ internal object ApkArchive {
         require(options.maxBytes > 0) { "安装包大小限制必须大于零" }
         val expectedDigest = options.expectedSha256?.lowercase(Locale.ROOT)
         require(expectedDigest == null || expectedDigest.matches(Regex("[0-9a-f]{64}"))) { "SHA-256 格式无效" }
+        val expectedMd5Digest = options.expectedMd5?.lowercase(Locale.ROOT)
+        require(expectedMd5Digest == null || expectedMd5Digest.matches(Regex("[0-9a-f]{32}"))) { "MD5 格式无效" }
         require(options.expectedPackageName == null || options.expectedPackageName.isNotBlank()) { "预期包名不能为空" }
         val ext = file.extension.lowercase(Locale.ROOT)
         require(ext in setOf("apk", "apks", "apkm", "xapk", "zip")) { "不支持的安装包格式" }
         require(file.length() <= options.maxBytes) { "安装文件大小超过限制" }
+        // 仅检查已知的输入副本大小；解压和系统会话仍可能需要更多空间。
+        val available = work.usableSpace
+        if (available > 0 && file.length() > available) throw IOException("安装临时目录可用空间不足")
         val snapshot = File(work, "input.$ext")
         val digest = if (expectedDigest != null) MessageDigest.getInstance("SHA-256") else null
+        val md5 = if (expectedMd5Digest != null) MessageDigest.getInstance("MD5") else null
         var inputSize = 0L
         file.inputStream().buffered().use { input ->
             snapshot.outputStream().buffered().use { output ->
@@ -44,6 +50,7 @@ internal object ApkArchive {
                     if (n.toLong() > options.maxBytes - inputSize) throw IOException("安装文件大小超过限制")
                     inputSize += n
                     digest?.update(buffer, 0, n)
+                    md5?.update(buffer, 0, n)
                     output.write(buffer, 0, n)
                 }
             }
@@ -51,6 +58,10 @@ internal object ApkArchive {
         if (digest != null) {
             val actual = digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
             require(actual == expectedDigest) { "安装文件 SHA-256 校验失败" }
+        }
+        if (md5 != null) {
+            val actual = md5.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
+            require(actual == expectedMd5Digest) { "安装文件 MD5 校验失败" }
         }
         if (ext == "apk") return verifyPackage(context, listOf(snapshot), options)
         val extracted = mutableListOf<File>()
