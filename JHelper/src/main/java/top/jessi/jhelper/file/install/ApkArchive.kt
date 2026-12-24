@@ -2,6 +2,7 @@ package top.jessi.jhelper.file.install
 
 import android.content.Context
 import android.os.Build
+import android.util.Log
 import java.io.File
 import java.io.IOException
 import java.nio.ByteBuffer
@@ -30,6 +31,7 @@ internal object ApkArchive {
         require(options.expectedPackageName == null || options.expectedPackageName.isNotBlank()) { "预期包名不能为空" }
         val ext = file.extension.lowercase(Locale.ROOT)
         require(ext in setOf("apk", "apks", "apkm", "xapk", "zip")) { "不支持的安装包格式" }
+        require(file.length() <= options.maxBytes) { "安装文件大小超过限制" }
         val snapshot = File(work, "input.$ext")
         val digest = if (expectedDigest != null) MessageDigest.getInstance("SHA-256") else null
         var inputSize = 0L
@@ -82,6 +84,7 @@ internal object ApkArchive {
                 extracted.add(output)
             }
         }
+        if (!snapshot.delete()) Log.w("AppInstaller", "无法提前清理安装包副本：$snapshot")
         require(extracted.isNotEmpty()) { "压缩包中没有 APK，或压缩包格式不受支持" }
         if (extracted.size == 1) return verifyPackage(context, extracted, options)
         // bundletool 的 toc.pb 决定变体和设备定向，不能只依据 Manifest 猜测。

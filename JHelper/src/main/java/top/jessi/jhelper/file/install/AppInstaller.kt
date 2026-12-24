@@ -24,6 +24,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 本地安装器。宿主需要自行声明 REQUEST_INSTALL_PACKAGES；静默安装还依赖设备授权。
@@ -49,6 +50,24 @@ object AppInstaller {
 
     fun interface Callback {
         fun onResult(result: Result)
+    }
+
+    /** 可在取得会话 ID 前释放回调；不会取消安装或阻止状态保存。 */
+    class Observation internal constructor(callback: Callback) {
+        private val callback = AtomicReference<Callback?>(callback)
+
+        /** 已派发或正在执行的回调可能继续执行。 */
+        fun stop(): Boolean = callback.getAndSet(null) != null
+
+        internal fun deliver(result: Result) {
+            val current = callback.get() ?: return
+            if (result.status == Status.SUCCESS || result.status == Status.FAILURE ||
+                result.status == Status.PERMISSION_REQUIRED || result.status == Status.SILENT_UNAVAILABLE ||
+                result.status == Status.RESULT_UNKNOWN) {
+                if (!callback.compareAndSet(current, null)) return
+            }
+            current.onResult(result)
+        }
     }
 
     private class Request(
@@ -89,6 +108,16 @@ object AppInstaller {
         install(context, file, silent, Options(), callback)
     }
 
+    /** 立即返回监听句柄，包含排队和准备阶段；停止监听不会取消安装。 */
+    @JvmStatic
+    @JvmOverloads
+    fun installWithHandle(context: Context, file: File, silent: Boolean = false,
+                          options: Options = Options(), callback: Callback): Observation {
+        val observation = Observation(callback)
+        install(context, file, silent, options, Callback { observation.deliver(it) })
+        return observation
+    }
+
     /** 安装私有副本，并按需校验输入文件摘要和基础 APK 包名。 */
     @JvmStatic
     fun install(context: Context, file: File, silent: Boolean, options: Options, callback: Callback) {
@@ -105,7 +134,7 @@ object AppInstaller {
             var commitAttempted = false
             var registered = false
             var token: String? = null
-            val work = File(app.cacheDir, "jhelper-install/${UUID.randomUUID()}")
+            var work: InstallWorkDir? = null
             try {
                 if (silent && !hasSilentCapability(app)) {
                     post(callback, Result(Status.SILENT_UNAVAILABLE, "未获得静默安装所需的系统权限或设备管理身份"))
@@ -117,8 +146,10 @@ object AppInstaller {
                     post(callback, Result(Status.PERMISSION_REQUIRED, "未获得安装未知应用的授权"))
                     return@execute
                 }
-                if (!work.mkdirs()) throw IllegalStateException("无法创建安装临时目录")
-                val apks = ApkArchive.prepare(app, file, work, options)
+                InstallWorkDir.cleanStale(app)
+                val currentWork = InstallWorkDir.create(app)
+                work = currentWork
+                val apks = ApkArchive.prepare(app, file, currentWork.directory, options)
                 val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
                 params.setSize(apks.sumOf { it.length() })
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -180,16 +211,16 @@ object AppInstaller {
                     val observer = synchronized(sessionLock) {
                         val current = InstallSessionStore.get(app, id)
                         if (current != null && current.token == requestToken && current.result.status == Status.PREPARING) {
-                            save(app, current.copy(result = installing))
-                            requests[id]?.takeIf { it.token == requestToken }
+                            val saved = save(app, current.copy(result = installing))
+                            requests[id]?.takeIf { it.token == requestToken }?.let { it to saved }
                         } else null
                     }
                     if (observer != null) main.post {
                         val active = synchronized(sessionLock) {
-                            requests[id] === observer && !observer.awaitingConfirmation
+                            requests[id] === observer.first && !observer.first.awaitingConfirmation
                         }
                         if (active) {
-                            observer.callback.onResult(installing)
+                            observer.first.callback.onResult(if (observer.second) installing else withSaveWarning(installing))
                         }
                     }
                 }
@@ -211,7 +242,7 @@ object AppInstaller {
                 synchronized(sessionLock) {
                     if (token != null && preparing[sessionId] == token) preparing.remove(sessionId)
                 }
-                work.deleteRecursively()
+                try { work?.close() } catch (e: Exception) { Log.w(TAG, "无法清理安装临时目录", e) }
             }
         } } catch (_: RejectedExecutionException) {
             post(callback, Result(Status.FAILURE, "安装任务过多，请稍后重试"))
@@ -242,13 +273,17 @@ object AppInstaller {
                     if (current != null && current.token == request.token && current.result.status == Status.USER_ACTION_REQUIRED &&
                         confirmations[sessionId] === previousConfirmation) {
                         confirmations.remove(sessionId)
-                        save(request.context, current.copy(result = Result(Status.INSTALLING,
-                            "确认界面已结束，等待系统结果", sessionId), confirmationFinished = true))
+                        val installing = Result(Status.INSTALLING, "确认界面已结束，等待系统结果", sessionId)
+                        val saved = save(request.context, current.copy(result = installing, confirmationFinished = true))
                         val observer = requests[sessionId]
                         if (observer != null && observer !== request && observer.token == request.token &&
                             observer.awaitingConfirmation) {
                             observer.awaitingConfirmation = false
                             main.postDelayed(observer.timeout, TIMEOUT_MS)
+                        }
+                        if (!saved && observer != null && observer.token == request.token) main.post {
+                            val active = synchronized(sessionLock) { requests[sessionId] === observer && !observer.awaitingConfirmation }
+                            if (active) observer.callback.onResult(withSaveWarning(installing))
                         }
                     }
                 }
@@ -512,8 +547,7 @@ object AppInstaller {
         }
         val observer = request.first
         if (observer != null) {
-            val delivered = if (request.second) result else result.copy(
-                message = listOfNotNull(result.message, "安装状态保存失败，重启后可能无法恢复").joinToString("；"))
+            val delivered = if (request.second) result else withSaveWarning(result)
             post(observer.callback, delivered)
         }
     }
@@ -523,6 +557,9 @@ object AppInstaller {
         if (!saved) Log.e(TAG, "无法保存安装会话状态：${entry.sessionId}")
         return saved
     }
+
+    private fun withSaveWarning(result: Result): Result = result.copy(
+        message = listOfNotNull(result.message, "安装状态保存失败，重启后可能无法恢复").joinToString("；"))
 
     private fun isFinal(status: Status): Boolean = status == Status.SUCCESS || status == Status.FAILURE ||
         status == Status.SILENT_UNAVAILABLE
