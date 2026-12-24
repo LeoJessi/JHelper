@@ -258,7 +258,6 @@ class FetchRealTime private constructor() {
         networkTimeMillis = networkTime
         localReferenceMillis = SystemClock.elapsedRealtime()
         synced = true
-        Log.d(TAG, "updateTimeReference: !!")
     }
 
     /**
