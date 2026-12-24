@@ -5,6 +5,7 @@ import android.os.Build
 import java.io.File
 import java.io.IOException
 import java.nio.ByteBuffer
+import java.security.MessageDigest
 import java.util.Locale
 import java.util.zip.ZipFile
 
@@ -12,7 +13,6 @@ import java.util.zip.ZipFile
 internal object ApkArchive {
     private const val MAX_ENTRIES = 4096
     private const val MAX_APKS = 256
-    private const val MAX_BYTES = 4L * 1024 * 1024 * 1024
     private const val MAX_MANIFEST = 4 * 1024 * 1024
     private const val ANDROID_NS = "http://schemas.android.com/apk/res/android"
     private val abiNames = setOf("armeabi", "armeabi_v7a", "arm64_v8a", "x86", "x86_64", "mips", "mips64")
@@ -22,16 +22,40 @@ internal object ApkArchive {
     private data class Part(val file: File, val pkg: String, val version: String, val split: String?,
                             val feature: Boolean, val module: String?)
 
-    fun prepare(context: Context, file: File, work: File): List<File> {
+    fun prepare(context: Context, file: File, work: File, options: AppInstaller.Options): List<File> {
         require(file.isFile && file.canRead()) { "安装文件不存在或不可读取" }
+        require(options.maxBytes > 0) { "安装包大小限制必须大于零" }
+        val expectedDigest = options.expectedSha256?.lowercase(Locale.ROOT)
+        require(expectedDigest == null || expectedDigest.matches(Regex("[0-9a-f]{64}"))) { "SHA-256 格式无效" }
+        require(options.expectedPackageName == null || options.expectedPackageName.isNotBlank()) { "预期包名不能为空" }
         val ext = file.extension.lowercase(Locale.ROOT)
         require(ext in setOf("apk", "apks", "apkm", "xapk", "zip")) { "不支持的安装包格式" }
-        if (ext == "apk") return listOf(file)
+        val snapshot = File(work, "input.$ext")
+        val digest = if (expectedDigest != null) MessageDigest.getInstance("SHA-256") else null
+        var inputSize = 0L
+        file.inputStream().buffered().use { input ->
+            snapshot.outputStream().buffered().use { output ->
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
+                    val n = input.read(buffer)
+                    if (n < 0) break
+                    if (n.toLong() > options.maxBytes - inputSize) throw IOException("安装文件大小超过限制")
+                    inputSize += n
+                    digest?.update(buffer, 0, n)
+                    output.write(buffer, 0, n)
+                }
+            }
+        }
+        if (digest != null) {
+            val actual = digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
+            require(actual == expectedDigest) { "安装文件 SHA-256 校验失败" }
+        }
+        if (ext == "apk") return verifyPackage(context, listOf(snapshot), options)
         val extracted = mutableListOf<File>()
         var total = 0L
         var count = 0
         var toc = false
-        ZipFile(file).use { zip ->
+        ZipFile(snapshot).use { zip ->
             val entries = zip.entries()
             while (entries.hasMoreElements()) {
                 val entry = entries.nextElement()
@@ -49,8 +73,8 @@ internal object ApkArchive {
                         while (true) {
                             val n = input.read(buffer)
                             if (n < 0) break
+                            if (n.toLong() > options.maxBytes - total) throw IOException("安装包解压大小超过限制")
                             total += n
-                            if (total > MAX_BYTES) throw IOException("安装包解压大小超过限制")
                             out.write(buffer, 0, n)
                         }
                     }
@@ -59,7 +83,7 @@ internal object ApkArchive {
             }
         }
         require(extracted.isNotEmpty()) { "压缩包中没有 APK，或压缩包格式不受支持" }
-        if (extracted.size == 1) return extracted
+        if (extracted.size == 1) return verifyPackage(context, extracted, options)
         // bundletool 的 toc.pb 决定变体和设备定向，不能只依据 Manifest 猜测。
         require(!toc) { "暂不支持自动选择带 toc.pb 的多 APK 变体" }
         val parts = extracted.map { readManifest(it) }
@@ -103,7 +127,16 @@ internal object ApkArchive {
                 result.add(dpi.minByOrNull { kotlin.math.abs(it.second - deviceDpi) }!!.first)
             }
         }
-        return result.map { it.file }
+        return verifyPackage(context, result.map { it.file }, options)
+    }
+
+    private fun verifyPackage(context: Context, apks: List<File>, options: AppInstaller.Options): List<File> {
+        val expected = options.expectedPackageName ?: return apks
+        @Suppress("DEPRECATION")
+        val info = context.packageManager.getPackageArchiveInfo(apks.first().absolutePath, 0)
+            ?: throw IOException("无法读取基础 APK 的包信息")
+        require(info.packageName == expected) { "安装包包名与预期不符" }
+        return apks
     }
 
     private fun readManifest(apk: File): Part {

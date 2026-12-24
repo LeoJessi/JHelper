@@ -18,8 +18,12 @@ import androidx.core.content.ContextCompat
 import androidx.core.net.toUri
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 /**
  * 本地安装器。宿主需要自行声明 REQUEST_INSTALL_PACKAGES；静默安装还依赖设备授权。
@@ -34,6 +38,13 @@ object AppInstaller {
         val sessionId: Int = -1,
         val confirmationIntent: Intent? = null,
         val systemStatus: Int? = null
+    )
+
+    /** SHA-256 针对传入的完整文件，必须由可信渠道提供。 */
+    data class Options @JvmOverloads constructor(
+        val maxBytes: Long = 4L * 1024 * 1024 * 1024,
+        val expectedSha256: String? = null,
+        val expectedPackageName: String? = null
     )
 
     fun interface Callback {
@@ -51,7 +62,7 @@ object AppInstaller {
     private val confirmations = HashMap<Int, Pair<String, Intent>>()
     private val preparing = HashMap<Int, String>()
     private val sessionLock = Any()
-    private val executor = Executors.newFixedThreadPool(2)
+    private val executor = ThreadPoolExecutor(2, 2, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue(16))
     private val statusExecutor = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
     private const val TIMEOUT_MS = 5L * 60 * 1000
@@ -75,8 +86,14 @@ object AppInstaller {
     @JvmStatic
     @JvmOverloads
     fun install(context: Context, file: File, silent: Boolean = false, callback: Callback) {
+        install(context, file, silent, Options(), callback)
+    }
+
+    /** 安装私有副本，并按需校验输入文件摘要和基础 APK 包名。 */
+    @JvmStatic
+    fun install(context: Context, file: File, silent: Boolean, options: Options, callback: Callback) {
         val app = context.applicationContext
-        executor.execute {
+        try { executor.execute {
             val installer = try {
                 app.packageManager.packageInstaller
             } catch (e: Exception) {
@@ -101,7 +118,7 @@ object AppInstaller {
                     return@execute
                 }
                 if (!work.mkdirs()) throw IllegalStateException("无法创建安装临时目录")
-                val apks = ApkArchive.prepare(app, file, work)
+                val apks = ApkArchive.prepare(app, file, work, options)
                 val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
                 params.setSize(apks.sumOf { it.length() })
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -196,6 +213,8 @@ object AppInstaller {
                 }
                 work.deleteRecursively()
             }
+        } } catch (_: RejectedExecutionException) {
+            post(callback, Result(Status.FAILURE, "安装任务过多，请稍后重试"))
         }
     }
 
@@ -327,6 +346,31 @@ object AppInstaller {
         true
     }
 
+    /** 删除结果未知且系统已无对应会话的记录；迟到的系统结果将被忽略。请先核实安装状态。 */
+    @JvmStatic
+    @WorkerThread
+    fun clearUnknownResult(context: Context, sessionId: Int): Boolean = synchronized(sessionLock) {
+        val app = context.applicationContext
+        val entry = InstallSessionStore.get(app, sessionId) ?: return false
+        if (materialize(entry).status != Status.RESULT_UNKNOWN || preparing.containsKey(sessionId) ||
+            requests.containsKey(sessionId)) return false
+        try {
+            if (app.packageManager.packageInstaller.getSessionInfo(sessionId) != null) return false
+        } catch (e: Exception) {
+            Log.w(TAG, "无法核实安装会话：$sessionId", e)
+            return false
+        }
+        if (!InstallSessionStore.remove(app, sessionId)) return false
+        confirmations.remove(sessionId)
+        try {
+            PendingIntent.getBroadcast(app, sessionId, resultIntent(app, sessionId, entry.token),
+                PendingIntent.FLAG_NO_CREATE or mutableFlag())?.cancel()
+        } catch (e: Exception) {
+            Log.w(TAG, "无法释放安装结果 PendingIntent：$sessionId", e)
+        }
+        true
+    }
+
     /**
      * 放弃等待确认的系统安装会话。返回 true 表示系统已接受放弃；已有监听收到失败回调。
      * 请在工作线程调用；会话已结束或无法放弃时返回 false。
@@ -414,13 +458,15 @@ object AppInstaller {
                         "$reason，且无法取消安装会话：${e.message}", id, systemStatus = status))
                 }
             } else {
-                val result = Result(Status.USER_ACTION_REQUIRED, sessionId = id,
+                var result = Result(Status.USER_ACTION_REQUIRED, sessionId = id,
                     confirmationIntent = Intent(confirmation), systemStatus = status)
                 val request = synchronized(sessionLock) {
                     val current = InstallSessionStore.get(context, id)
                     if (current == null || current.token != token || isFinal(current.result.status)) return
                     confirmations[id] = token to confirmation
-                    save(context, current.copy(result = result, confirmationFinished = false))
+                    if (!save(context, current.copy(result = result, confirmationFinished = false))) {
+                        result = result.copy(message = "安装状态保存失败，重启后可能无法恢复")
+                    }
                     requests[id]?.takeIf { it.token == token }?.also {
                         it.awaitingConfirmation = true
                         main.removeCallbacks(it.timeout)
@@ -446,7 +492,7 @@ object AppInstaller {
         val request = synchronized(sessionLock) {
             val entry = InstallSessionStore.get(context, id) ?: return
             if (entry.token != token || isFinal(entry.result.status)) return
-            save(context, entry.copy(result = result))
+            val persisted = save(context, entry.copy(result = result))
             if (isFinal(result.status)) {
                 confirmations.remove(id)
                 // 若进程已重启，通过相同的 Intent 身份找回并释放系统 PendingIntent。
@@ -462,13 +508,20 @@ object AppInstaller {
                 requests.remove(id)
                 main.removeCallbacks(current.timeout)
             }
-            current
+            current to persisted
         }
-        if (request != null) post(request.callback, result)
+        val observer = request.first
+        if (observer != null) {
+            val delivered = if (request.second) result else result.copy(
+                message = listOfNotNull(result.message, "安装状态保存失败，重启后可能无法恢复").joinToString("；"))
+            post(observer.callback, delivered)
+        }
     }
 
-    private fun save(context: Context, entry: InstallSessionStore.Entry) {
-        if (!InstallSessionStore.put(context, entry)) Log.e(TAG, "无法保存安装会话状态：${entry.sessionId}")
+    private fun save(context: Context, entry: InstallSessionStore.Entry): Boolean {
+        val saved = InstallSessionStore.put(context, entry)
+        if (!saved) Log.e(TAG, "无法保存安装会话状态：${entry.sessionId}")
+        return saved
     }
 
     private fun isFinal(status: Status): Boolean = status == Status.SUCCESS || status == Status.FAILURE ||

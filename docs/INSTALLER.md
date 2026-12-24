@@ -16,6 +16,23 @@ Android 8.0（API 26）及以上，普通安装还需要用户在系统设置中
 
 安装方法接收本地 `File` 或文件路径，调用方需确保文件存在且应用具有读取权限；当前接口不直接接收 `content://` URI，也不负责下载文件。压缩包解压和会话写入都在后台线程执行，回调在主线程执行。
 
+安装前会将输入复制到应用私有缓存，再使用该副本。最多并行处理 2 个任务，另有 16 个排队位置；队列已满时回调 `FAILURE`。默认限制输入文件及解压出的 APK 总量分别不超过 4 GiB；复制和解压可能同时占用缓存空间，具体设备可用空间不足时会失败。
+
+对来源和身份有要求时，应从可信渠道获取完整输入文件的 SHA-256，并指定预期包名及适合业务的大小限制：
+
+```kotlin
+val options = AppInstaller.Options(
+    maxBytes = 512L * 1024 * 1024,
+    expectedSha256 = trustedSha256,
+    expectedPackageName = "com.example.app"
+)
+AppInstaller.install(context, file, false, options) { result ->
+    // 根据 result.status 处理状态。
+}
+```
+
+摘要针对传入的整个文件；对压缩包而言不是其中某一个 APK。包名检查仅检查基础 APK 声明的身份，不等于验证发布者；可信摘要必须独立于不可信安装包获得。系统仍负责 APK 签名和安装兼容性验证。没有提供这些选项时，模块不会验证安装包是否来自预期发布者。
+
 > Google Play 对 `REQUEST_INSTALL_PACKAGES` 及安装用途有政策限制；准备上架时，应由宿主应用结合当时的政策检查权限、实际用途和提交材料。
 
 ## 普通安装
@@ -90,6 +107,8 @@ Files.install(context, file, silent = true) { result ->
 
 同一次请求可能产生多个回调；中间状态可能因处理速度较快而被跳过。`Result` 中的 `message` 和 `systemStatus` 可能为空；`sessionId` 为负数表示未创建安装会话。
 
+收到待确认或最终结果时，如果状态保存失败，当前监听者的 `message` 会提示重启后可能无法恢复；没有监听者时只能通过日志发现，不能保证进程重启后恢复该结果。
+
 | 状态 | 含义 |
 | --- | --- |
 | `PREPARING` | 已创建会话，正在向系统会话写入 APK；在此之前可能已经完成压缩包解析和解压。 |
@@ -119,6 +138,7 @@ Android 没有通用的“用户刚点击确认、系统开始安装”独立回
 | `getResults(context)` | 查询尚未删除的所有记录。 |
 | `observe(context, sessionId, callback)` | 注册新的监听并发送当前状态；已有监听或记录不存在时返回 `false`。已结束会话只发送保存的最终状态。 |
 | `clearResult(context, sessionId)` | 删除已结束的记录；进行中和结果未知的记录不能删除。 |
+| `clearUnknownResult(context, sessionId)` | 删除结果未知、没有本进程监听且系统已无对应会话的记录。先核实实际安装状态；删除后迟到的结果会被忽略。 |
 | `abandonPendingConfirmation(context, sessionId)` | 尝试放弃等待确认的系统会话；系统接受后返回 `true`，已有监听收到失败状态。 |
 
 不再需要实时回调时，可调用 `AppInstaller.stopObserving(sessionId)` 释放当前监听。它不会取消系统安装，也不会阻止后续结果被保存；需要时可再通过 `observe` 注册新的监听。
