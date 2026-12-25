@@ -1,2 +1,10 @@
 include ':sample'
 include ':JHelper'
+
+
+//includeBuild('D:/Android/AndroidProjects/jessi/JHelper') {
+//    dependencySubstitution {
+//        substitute module('com.github.LeoJessi:JHelper') using project(':JHelper')
+//    }
+//}
+

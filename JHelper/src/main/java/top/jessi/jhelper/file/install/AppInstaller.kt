@@ -42,13 +42,21 @@ object AppInstaller {
         val systemStatus: Int? = null
     )
 
-    /** 摘要针对传入的完整文件；同时指定时均须匹配。SHA-256 应由可信渠道提供。 */
+    /**
+     * 摘要针对传入的完整文件；同时指定时均须匹配。SHA-256 应由可信渠道提供。
+     * with 方法返回新的配置，不会修改当前对象。
+     */
     data class Options @JvmOverloads constructor(
         val maxBytes: Long = 1024L * 1024 * 1024,
         val expectedSha256: String? = null,
         val expectedPackageName: String? = null,
         val expectedMd5: String? = null
-    )
+    ) {
+        fun withMaxBytes(maxBytes: Long): Options = copy(maxBytes = maxBytes)
+        fun withExpectedSha256(expectedSha256: String?): Options = copy(expectedSha256 = expectedSha256)
+        fun withExpectedPackageName(expectedPackageName: String?): Options = copy(expectedPackageName = expectedPackageName)
+        fun withExpectedMd5(expectedMd5: String?): Options = copy(expectedMd5 = expectedMd5)
+    }
 
     fun interface Callback {
         fun onResult(result: Result)
