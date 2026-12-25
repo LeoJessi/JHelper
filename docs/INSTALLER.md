@@ -1,6 +1,6 @@
 # 本地应用安装
 
-JHelper 提供 `Files.install(...)` 和 `AppInstaller.install(...)`，用于安装本地 APK 及部分包含 APK 的压缩包。支持 Android 5.0（API 21）及以上；具体安装结果由系统返回。
+JHelper 提供 `AppInstaller.install(...)`，用于安装本地 APK 及部分包含 APK 的压缩包。支持 Android 5.0（API 21）及以上；具体安装结果由系统返回。
 
 ## 接入前准备
 
@@ -28,7 +28,7 @@ val options = AppInstaller.Options(
     expectedSha256 = trustedSha256,
     expectedPackageName = "com.example.app"
 )
-Files.install(context, file, options = options) { result ->
+AppInstaller.install(context, file, options = options) { result ->
     // 根据 result.status 处理状态。
 }
 ```
@@ -39,7 +39,7 @@ Files.install(context, file, options = options) { result ->
 
 ```kotlin
 val options = AppInstaller.Options(expectedMd5 = serverMd5)
-Files.install(context, file, options = options) { result ->
+AppInstaller.install(context, file, options = options) { result ->
     // 根据 result.status 处理状态。
 }
 ```
@@ -68,7 +68,6 @@ observation.stop()
 
 ```kotlin
 import androidx.activity.result.contract.ActivityResultContracts
-import top.jessi.jhelper.file.Files
 import top.jessi.jhelper.file.install.AppInstaller
 import java.io.File
 
@@ -87,7 +86,7 @@ private val installConfirmation = registerForActivityResult(
 }
 
 private fun installFile(file: File) {
-    Files.install(this, file) { result ->
+    AppInstaller.install(this, file) { result ->
         if (result.sessionId >= 0) {
             // 持久保存 sessionId，供界面重建或进程重启后查询。
         }
@@ -126,7 +125,7 @@ private fun installFile(file: File) {
 调用时显式设置 `silent = true`：
 
 ```kotlin
-Files.install(context, file, silent = true) { result ->
+AppInstaller.install(context, file, silent = true) { result ->
     // 根据 result.status 处理进度、成功或失败。
 }
 ```

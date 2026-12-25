@@ -8,7 +8,6 @@ import android.text.TextUtils
 import android.util.Log
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
-import top.jessi.jhelper.file.install.AppInstaller
 import java.io.BufferedReader
 import java.io.Closeable
 import java.io.File
@@ -719,34 +718,6 @@ object Files {
             return false
         }
         return true
-    }
-
-    /** 默认普通安装；silent 为 true 时严格静默。 */
-    @JvmStatic
-    @JvmOverloads
-    fun install(context: Context, path: String, silent: Boolean = false, callback: AppInstaller.Callback) {
-        AppInstaller.install(context, path, silent, callback)
-    }
-
-    /** 可指定文件大小上限、可信摘要和预期包名。 */
-    @JvmStatic
-    @JvmOverloads
-    fun install(context: Context, path: String, silent: Boolean = false, options: AppInstaller.Options, callback: AppInstaller.Callback) {
-        AppInstaller.install(context, path, silent, options, callback)
-    }
-
-    /** 回调在主线程执行，用户确认 Intent 由调用方负责启动。 */
-    @JvmStatic
-    @JvmOverloads
-    fun install(context: Context, file: File, silent: Boolean = false, callback: AppInstaller.Callback) {
-        AppInstaller.install(context, file, silent, callback)
-    }
-
-    /** 可指定文件大小上限、可信摘要和预期包名。 */
-    @JvmStatic
-    @JvmOverloads
-    fun install(context: Context, file: File, silent: Boolean = false, options: AppInstaller.Options, callback: AppInstaller.Callback) {
-        AppInstaller.install(context, file, silent, options, callback)
     }
 
 }
